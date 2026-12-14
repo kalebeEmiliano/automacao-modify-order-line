@@ -33,7 +33,7 @@ import os
 import pandas as pd
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-VERSAO = "12.1 (endereço configurável)"
+VERSAO = "13 (voltar robusto)"
 
 # ===================== CONFIGURAÇÃO =====================
 PLANILHA = "pedidos.xlsx"      # .xlsx ou .csv
@@ -367,26 +367,78 @@ def clicar_ok(page):
     fechar_mensagens(page)
 
 
+URL_PESQUISA = None   # guardado no início: endereço da tela de pesquisa
+
+
+def na_pesquisa(page, timeout=6000):
+    """True se o campo de pesquisa de pedido está visível."""
+    try:
+        achar(page, 'input[name="editField"]', timeout=timeout)
+        return True
+    except PWTimeout:
+        return False
+
+
+def voltar_para_pesquisa(page):
+    """Volta para a tela de pesquisa de pedido. Tenta, nesta ordem:
+    botão Voltar (id/tooltip) -> voltar do navegador -> abrir o endereço da pesquisa -> recarregar.
+    Retorna o método que funcionou."""
+    if na_pesquisa(page, timeout=1500):
+        return "já estava na pesquisa"
+
+    def botao():
+        for bid in VOLTAR_IDS:
+            for fr in page.frames:
+                loc = fr.locator(f'a.x-btn[id="{bid}"]')
+                if loc.count() and loc.first.is_visible():
+                    loc.first.click()
+                    return
+        clicar_botao(page, BTN_VOLTAR, timeout=2000)
+
+    def abrir_url():
+        if URL_PESQUISA:
+            page.goto(URL_PESQUISA, wait_until="domcontentloaded")
+
+    metodos = [
+        ("botão Voltar", botao, 6000),
+        ("voltar do navegador", lambda: page.go_back(wait_until="domcontentloaded"), 10000),
+        ("endereço da pesquisa", abrir_url, 30000),
+        ("recarregar página", lambda: page.reload(wait_until="domcontentloaded"), 30000),
+    ]
+    for nome, acao, espera in metodos:
+        try:
+            acao()
+        except Exception:
+            continue
+        if na_pesquisa(page, timeout=espera):
+            pausa()
+            return nome
+    raise PWTimeout("Não consegui voltar para a tela de pesquisa")
+
+
 def clicar_voltar(page):
-    """Voltar é um botão só com ícone (button-1601). Tenta pelo id e depois por tooltip."""
-    for bid in VOLTAR_IDS:
-        for fr in page.frames:
-            loc = fr.locator(f'a.x-btn[id="{bid}"]')
-            if loc.count() and loc.first.is_visible():
-                loc.first.click()
-                pausa(1.5)
-                return
-    clicar_botao(page, BTN_VOLTAR)
-    pausa(1.5)
+    return voltar_para_pesquisa(page)
 
 
 def processar(page, pedido, item, teste=False):
     etapa = ""
     try:
+        etapa = "Voltar para a pesquisa"
+        voltar_para_pesquisa(page)
+
         etapa = "Pesquisar pedido"
         digitar(achar(page, 'input[name="editField"]'), pedido)
         etapa = "Abrir pedido"
-        achar(page, "span.rpux-link-grid-column-link", texto=pedido).click()
+        try:
+            link = achar(page, "span.rpux-link-grid-column-link", texto=pedido, timeout=10000)
+        except PWTimeout:
+            # pesquisa não carregou: digita e dá Enter de novo
+            digitar(achar(page, 'input[name="editField"]'), pedido)
+            try:
+                link = achar(page, "span.rpux-link-grid-column-link", texto=pedido)
+            except PWTimeout:
+                raise PWTimeout("pedido não apareceu na pesquisa (não existe, já expedido ou fora do filtro da tela?)")
+        link.click()
         pausa(1.5)
 
         etapa = "Filtrar item"
@@ -423,10 +475,6 @@ def processar(page, pedido, item, teste=False):
               "(não no navegador) para o script clicar em OK... ")
         etapa = "OK"
         clicar_ok(page)
-
-        etapa = "Voltar"
-        fechar_mensagens(page)
-        clicar_voltar(page)
     except Exception as e:
         raise RuntimeError(f"[{etapa}] {str(e).splitlines()[0]}") from e
 
@@ -468,7 +516,7 @@ def recuperar(page):
         page.keyboard.press("Escape")
         time.sleep(0.3)
     try:
-        clicar_voltar(page)
+        voltar_para_pesquisa(page)
     except Exception:
         pass
 
@@ -534,6 +582,8 @@ def main():
         browser = p.chromium.connect_over_cdp(CDP_URL)
         page = pegar_aba(browser)
         page.bring_to_front()
+        global URL_PESQUISA
+        URL_PESQUISA = page.url
 
         if "--botoes" in sys.argv:
             listar_botoes(page)
@@ -549,6 +599,9 @@ def main():
         if teste:
             linhas = linhas[:1]
         print(f"{len(linhas)} linha(s) para processar.")
+        if not na_pesquisa(page, timeout=3000):
+            sys.exit("Deixe o navegador na tela de PESQUISA de pedidos do Outbound Planner "
+                     "(com o campo de pedido visível) e rode de novo.")
 
         Path("erros").mkdir(exist_ok=True)
         log_nome = f"log_{datetime.now():%Y%m%d_%H%M%S}.csv"
@@ -560,9 +613,14 @@ def main():
                 print(f"[{n}/{len(linhas)}] Pedido {pedido} | Item {item} ... ", end="", flush=True)
                 try:
                     processar(page, pedido, item, teste)
-                    log.writerow([f"{datetime.now():%d/%m/%Y %H:%M:%S}", pedido, item, "OK", ""])
                     ok += 1
-                    print("OK")
+                    detalhe = ""
+                    try:
+                        detalhe = "voltou via " + voltar_para_pesquisa(page)
+                    except Exception as ev:
+                        detalhe = f"alterado, mas não voltou sozinho: {str(ev).splitlines()[0]}"
+                    log.writerow([f"{datetime.now():%d/%m/%Y %H:%M:%S}", pedido, item, "OK", detalhe])
+                    print(f"OK ({detalhe})")
                 except Exception as e:
                     msg = str(e).splitlines()[0][:200]
                     try:
