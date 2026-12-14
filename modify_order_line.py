@@ -33,7 +33,7 @@ import os
 import pandas as pd
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-VERSAO = "13 (voltar robusto)"
+VERSAO = "14 (confere tela de pesquisa)"
 
 # ===================== CONFIGURAÇÃO =====================
 PLANILHA = "pedidos.xlsx"      # .xlsx ou .csv
@@ -367,23 +367,49 @@ def clicar_ok(page):
     fechar_mensagens(page)
 
 
-URL_PESQUISA = None   # guardado no início: endereço da tela de pesquisa
+URL_PESQUISA = None        # endereço da tela de pesquisa, guardado no início
+FILTRO_NA_PESQUISA = False  # se o filtro de item já aparece na tela de pesquisa
+
+SEL_PESQUISA = 'input[name="editField"]'
+SEL_FILTRO_ITEM = 'input[id^="rpFilterComboBox-"][id$="-inputEl"]'
+
+
+def _visivel(page, seletor):
+    for fr in page.frames:
+        try:
+            loc = fr.locator(seletor)
+            for i in range(loc.count()):
+                if loc.nth(i).is_visible():
+                    return True
+        except Exception:
+            pass
+    return False
 
 
 def na_pesquisa(page, timeout=6000):
-    """True se o campo de pesquisa de pedido está visível."""
-    try:
-        achar(page, 'input[name="editField"]', timeout=timeout)
-        return True
-    except PWTimeout:
-        return False
+    """True só se estiver de fato na tela de pesquisa de pedidos: campo de pedido visível
+    e a tela do pedido (com o filtro de item) fechada."""
+    fim = time.time() + timeout / 1000
+    while True:
+        if FILTRO_NA_PESQUISA:
+            # o filtro de item não diferencia as telas: usa o endereço
+            tela_ok = URL_PESQUISA is None or page.url == URL_PESQUISA
+        else:
+            # na tela do pedido aparece o filtro de item; na pesquisa, não
+            tela_ok = not _visivel(page, SEL_FILTRO_ITEM)
+        if tela_ok and _visivel(page, SEL_PESQUISA):
+            return True
+        if time.time() >= fim:
+            return False
+        time.sleep(0.3)
 
 
-def voltar_para_pesquisa(page):
+def voltar_para_pesquisa(page, forcar=False):
     """Volta para a tela de pesquisa de pedido. Tenta, nesta ordem:
     botão Voltar (id/tooltip) -> voltar do navegador -> abrir o endereço da pesquisa -> recarregar.
+    Com forcar=True (depois de alterar um item) sempre executa a volta.
     Retorna o método que funcionou."""
-    if na_pesquisa(page, timeout=1500):
+    if not forcar and na_pesquisa(page, timeout=1500):
         return "já estava na pesquisa"
 
     def botao():
@@ -582,8 +608,9 @@ def main():
         browser = p.chromium.connect_over_cdp(CDP_URL)
         page = pegar_aba(browser)
         page.bring_to_front()
-        global URL_PESQUISA
+        global URL_PESQUISA, FILTRO_NA_PESQUISA
         URL_PESQUISA = page.url
+        FILTRO_NA_PESQUISA = _visivel(page, SEL_FILTRO_ITEM)
 
         if "--botoes" in sys.argv:
             listar_botoes(page)
@@ -616,7 +643,7 @@ def main():
                     ok += 1
                     detalhe = ""
                     try:
-                        detalhe = "voltou via " + voltar_para_pesquisa(page)
+                        detalhe = "voltou via " + voltar_para_pesquisa(page, forcar=True)
                     except Exception as ev:
                         detalhe = f"alterado, mas não voltou sozinho: {str(ev).splitlines()[0]}"
                     log.writerow([f"{datetime.now():%d/%m/%Y %H:%M:%S}", pedido, item, "OK", detalhe])
