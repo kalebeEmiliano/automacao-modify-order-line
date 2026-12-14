@@ -33,7 +33,7 @@ import os
 import pandas as pd
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-VERSAO = "14 (confere tela de pesquisa)"
+VERSAO = "15 (voltar pelo botão do título)"
 
 # ===================== CONFIGURAÇÃO =====================
 PLANILHA = "pedidos.xlsx"      # .xlsx ou .csv
@@ -374,6 +374,42 @@ SEL_PESQUISA = 'input[name="editField"]'
 SEL_FILTRO_ITEM = 'input[id^="rpFilterComboBox-"][id$="-inputEl"]'
 
 
+JS_TELA_PEDIDO = r"""() => {
+    // acha o título "Order - 123456789" visível e o botão ◀ mais próximo dele
+    const re = /^\s*Order\s*-\s*\d+\s*$/i;
+    let melhor = null;
+    for (const el of document.querySelectorAll('body *')) {
+        if (!el.offsetParent || el.children.length) continue;
+        if (!re.test(el.textContent || '')) continue;
+        let p = el, nivel = 0;
+        while (p && nivel < 6) {
+            const b = [...p.querySelectorAll('a.x-btn')].find(x => x.offsetParent);
+            if (b) {
+                if (!melhor || nivel < melhor.nivel)
+                    melhor = {titulo: el.textContent.trim(), voltar: b.id, nivel};
+                break;
+            }
+            p = p.parentElement; nivel++;
+        }
+        if (!melhor) melhor = {titulo: el.textContent.trim(), voltar: null, nivel: 99};
+    }
+    return melhor;
+}"""
+
+
+def tela_pedido(page):
+    """Se a tela de um pedido estiver aberta, retorna {titulo, voltar, frame}; senão None."""
+    for fr in page.frames:
+        try:
+            r = fr.evaluate(JS_TELA_PEDIDO)
+        except Exception:
+            r = None
+        if r:
+            r["frame"] = fr
+            return r
+    return None
+
+
 def _visivel(page, seletor):
     for fr in page.frames:
         try:
@@ -387,17 +423,11 @@ def _visivel(page, seletor):
 
 
 def na_pesquisa(page, timeout=6000):
-    """True só se estiver de fato na tela de pesquisa de pedidos: campo de pedido visível
-    e a tela do pedido (com o filtro de item) fechada."""
+    """True só se estiver de fato na tela de pesquisa: campo de pesquisa visível
+    e nenhuma tela de pedido ("Order - <número>") aberta."""
     fim = time.time() + timeout / 1000
     while True:
-        if FILTRO_NA_PESQUISA:
-            # o filtro de item não diferencia as telas: usa o endereço
-            tela_ok = URL_PESQUISA is None or page.url == URL_PESQUISA
-        else:
-            # na tela do pedido aparece o filtro de item; na pesquisa, não
-            tela_ok = not _visivel(page, SEL_FILTRO_ITEM)
-        if tela_ok and _visivel(page, SEL_PESQUISA):
+        if tela_pedido(page) is None and _visivel(page, SEL_PESQUISA):
             return True
         if time.time() >= fim:
             return False
@@ -413,6 +443,10 @@ def voltar_para_pesquisa(page, forcar=False):
         return "já estava na pesquisa"
 
     def botao():
+        tp = tela_pedido(page)
+        if tp and tp.get("voltar"):                 # botão ◀ ao lado de "Order - <número>"
+            tp["frame"].locator(f'[id="{tp["voltar"]}"]').click()
+            return
         for bid in VOLTAR_IDS:
             for fr in page.frames:
                 loc = fr.locator(f'a.x-btn[id="{bid}"]')
